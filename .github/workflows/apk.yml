@@ -53,7 +53,14 @@ jobs:
 
       - name: APK bauen
         working-directory: android
-        run: ./gradlew assembleDebug
+        run: |
+          # Maven Central weist Anfragen von GitHub manchmal kurz ab (Fehler 429), dann nach einer Pause erneut versuchen
+          for i in 1 2 3 4; do
+            ./gradlew assembleDebug && exit 0
+            echo "Versuch $i fehlgeschlagen, warte 90 Sekunden"
+            sleep 90
+          done
+          exit 1
 
       - name: APK umbenennen
         run: cp android/app/build/outputs/apk/debug/app-debug.apk Ankuenfte.apk
