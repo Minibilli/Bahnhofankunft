@@ -65,6 +65,21 @@
   #stops li.gap .rail::before { background:repeating-linear-gradient(#ec0016 0 6px, transparent 6px 10px); width:3px; margin-left:-1.5px; }
   #stops li.gap .nm { padding:4px 0; }
   #stops li.cancelled .nm b { text-decoration:line-through; }
+  .top { display:flex; align-items:center; justify-content:space-between; gap:10px; }
+  .top h1 { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .topbtns { display:flex; gap:6px; flex:0 0 auto; }
+  #gosearch, #cfg { margin:0; flex:0 0 auto; background:#333; padding:8px 12px; }
+  #search { position:fixed; inset:0; background:var(--bg); overflow:auto; z-index:15; display:none; }
+  #search header { display:flex; align-items:center; gap:12px; }
+  #sback { margin:0; background:#333; padding:10px 14px; font-size:16px; }
+  #stitle { font-size:20px; font-weight:700; }
+  .sform { padding:12px; display:flex; flex-direction:column; gap:10px; }
+  .sform label { display:flex; flex-direction:column; gap:4px; flex:1; min-width:0; color:var(--mut); font-size:12px; }
+  .sform .srow { display:flex; flex-direction:column; gap:8px; }
+  .sform input { width:100%; }
+  #sgo { font-size:16px; padding:12px; }
+  #sinfo { color:var(--mut); font-size:13px; line-height:1.4; }
+  #sres { list-style:none; margin:0; padding:0 12px 32px; }
   #msg { padding:16px; color:var(--mut); }
   footer { padding:0 16px 24px; color:var(--mut); font-size:12px; }
   footer a { color:var(--mut); }
@@ -72,7 +87,7 @@
 </head>
 <body>
 <header>
-  <h1 id="station">Ankünfte</h1>
+  <div class="top"><h1 id="station">Ankünfte</h1><div class="topbtns"></div></div>
   <div class="sub" id="upd">Bahnhof eingeben oder Standort nutzen</div>
   <div class="row">
     <input id="q" type="search" placeholder="Bahnhof suchen …" autocomplete="off">
@@ -91,7 +106,7 @@
 </header>
 <div id="msg"></div>
 <ul id="list"></ul>
-<footer>Daten: <a href="https://transitous.org/sources/">Transitous</a> · Karten: © OpenStreetMap-Mitwirkende · Version 4</footer>
+<footer>Daten: <a href="https://transitous.org/sources/">Transitous</a> · Karten: © OpenStreetMap-Mitwirkende · Version 13</footer>
 
 <div id="detail">
   <header>
@@ -112,11 +127,130 @@ const fmt = iso => new Date(iso).toLocaleTimeString("de-DE", {hour:"2-digit", mi
 const save = s => { try { localStorage.setItem("stop", JSON.stringify(s)); } catch (e) {} };
 const restore = () => { try { return JSON.parse(localStorage.getItem("stop")); } catch (e) { return null; } };
 
+// ---------- Datenquelle: offizielle DB-Timetables-API über eigenen Zwischenserver ----------
+const DBW = "https://lively-king-6a88.mario-2504.workers.dev";
+async function dbGet(path) {
+  let r;
+  try { r = await fetch(DBW + "/db/" + path); }
+  catch (e) { throw new Error("Zwischenserver nicht erreichbar"); }
+  if (!r.ok) {
+    let b = ""; try { b = (await r.text()).replace(/\s+/g, " ").slice(0, 120); } catch (e) {}
+    throw new Error("DB-Schnittstelle meldet HTTP " + r.status + (b ? ": " + b : ""));
+  }
+  const doc = new DOMParser().parseFromString(await r.text(), "application/xml");
+  if (doc.querySelector("parsererror")) throw new Error("Antwort der DB nicht lesbar");
+  return doc;
+}
+const pad2 = n => String(n).padStart(2, "0");
+const dbDate = d => pad2(d.getFullYear() % 100) + pad2(d.getMonth() + 1) + pad2(d.getDate());
+const dbTime = s => s && s.length === 10 ? new Date(2000 + +s.slice(0, 2), +s.slice(2, 4) - 1, +s.slice(4, 6), +s.slice(6, 8), +s.slice(8, 10)) : null;
+const leadLetters = x => { const m = String(x || "").toUpperCase().trim().match(/^[A-ZÄÖÜ]+/); return m ? m[0] : ""; };
+
+// Bahnhofssuche bei der DB (liefert Name + EVA-Nummer)
+async function dbStations(term) {
+  const doc = await dbGet("station/" + encodeURIComponent(term));
+  return [...doc.querySelectorAll("station")].map(e => ({name: e.getAttribute("name"), eva: e.getAttribute("eva")})).filter(x => x.eva);
+}
+function nameVariants(name) {
+  const out = [];
+  const add = x => { x = x.replace(/\s+/g, " ").trim(); if (x.length > 1 && !out.includes(x)) out.push(x); };
+  const base = name.split(",")[0].replace(/\(.*?\)/g, "");
+  const hb = base.replace(/Hauptbahnhof/gi, "Hbf");
+  const strip = x => x.replace(/\b(Bahnhof|Bhf\.?|Bf\.?|Haltepunkt|Hp)\b/gi, "");
+  for (const b of [name, base, hb, strip(base), strip(hb)]) {
+    add(b); add(b.replace(/-/g, " ")); add(b.replace(/ /g, "-"));
+  }
+  const w = strip(hb).trim().split(" ");           // zuletzt: Wörter von hinten weglassen
+  for (let n = w.length - 1; n >= 1; n--) add(w.slice(0, n).join(" "));
+  return out;
+}
+async function dbEva(name) {
+  for (const t of nameVariants(name)) {
+    let l; try { l = await dbStations(t); } catch (e) { if (/HTTP 404/.test(e.message)) continue; throw e; }
+    if (!l.length) continue;
+    const ex = l.find(x => x.name.toLowerCase() === t.toLowerCase());
+    return (ex || l[0]).eva;
+  }
+  throw new Error("Bahnhof nicht in der DB-Datenbank gefunden: " + name);
+}
+
+// Ankunftstafel: Fahrplan (plan, mehrere Stunden) + aktuelle Änderungen (fchg) zusammengeführt
+async function dbBoard(eva, stationName) {
+  const now = new Date();
+  const hrs = [-1, 0, 1, 2, 3].map(k => new Date(now.getTime() + k * 3600000));
+  const [chg, ...plans] = await Promise.all([
+    dbGet("fchg/" + eva).catch(() => null),
+    ...hrs.map(h => dbGet(`plan/${eva}/${dbDate(h)}/${pad2(h.getHours())}`).catch(() => null))
+  ]);
+  if (!plans.some(Boolean)) throw new Error("Keine Fahrplandaten von der DB erhalten");
+  const ch = new Map();
+  if (chg) for (const s of chg.querySelectorAll("s")) {
+    const ar = s.querySelector("ar");
+    if (ar) ch.set(s.getAttribute("id"), {ct: ar.getAttribute("ct"), cp: ar.getAttribute("cp"), cs: ar.getAttribute("cs")});
+  }
+  const seen = new Set(), out = [];
+  const lo = now.getTime() - 60000, hi = now.getTime() + 3 * 3600000;
+  for (const doc of plans) {
+    if (!doc) continue;
+    for (const s of doc.querySelectorAll("s")) {
+      const id = s.getAttribute("id");
+      if (seen.has(id)) continue;
+      seen.add(id);
+      const ar = s.querySelector("ar");
+      if (!ar) continue;                               // Startbahnhof des Zuges: keine Ankunft
+      const dp = s.querySelector("dp"), tl = s.querySelector("tl");
+      const c = ch.get(id) || {};
+      const planned = dbTime(ar.getAttribute("pt"));
+      if (!planned) continue;
+      const actual = dbTime(c.ct) || planned;
+      if (actual < lo || actual > hi) continue;
+      const cat = tl ? tl.getAttribute("c") || "" : "", num = tl ? tl.getAttribute("n") || "" : "";
+      const ln = ar.getAttribute("l") || "";
+      const nm = ln ? (/^[A-Za-zÄÖÜ]/.test(ln) ? ln : cat + ln) : (cat + " " + num).trim();
+      const arPath = (ar.getAttribute("ppth") || "").split("|").filter(Boolean);
+      const dpPath = dp ? (dp.getAttribute("ppth") || "").split("|").filter(Boolean) : [];
+      out.push({
+        displayName: nm, routeShortName: leadLetters(nm) || cat, tripShortName: num, mode: "RAIL",
+        realTime: !!chg, cancelled: c.cs === "c",
+        tripFrom: {name: arPath[0] || ""}, headsign: dpPath.length ? dpPath[dpPath.length - 1] : stationName,
+        place: {scheduledArrival: planned.toISOString(), arrival: actual.toISOString(), track: c.cp || ar.getAttribute("pp") || ""},
+        reason: "", db: {id, planned, actual, cat, num, arPath, dpPath, station: stationName}
+      });
+    }
+  }
+  return out.sort((a, b) => a.db.actual - b.db.actual);
+}
+
+// Passenden Zuglauf bei Transitous finden (für die Positionsanzeige im Zugdetail)
+async function dbTripId(a) {
+  const d = a.db;
+  if (!stop.id) {
+    const g = await api(`/v1/geocode?text=${encodeURIComponent(d.station)}&type=STOP&language=de`);
+    const ex = g.find(x => x.name.toLowerCase() === d.station.toLowerCase()) || g[0];
+    if (!ex) return null;
+    stop.id = ex.id; save(stop);
+  }
+  const t0 = new Date(d.planned.getTime() - 15 * 60000);
+  const data = await api(`/v5/stoptimes?stopId=${encodeURIComponent(stop.id)}&n=200&arriveBy=true&time=${encodeURIComponent(t0.toISOString())}&direction=LATER`);
+  const unz = x => String(x).replace(/^0+/, "");
+  const want = unz(String(d.num).replace(/\D/g, ""));
+  let best = null, bestDiff = Infinity;
+  for (const st of (data.stopTimes || [])) {
+    if (st.mode && !RAIL.test(st.mode)) continue;
+    const nums = [st.tripShortName, st.displayName, st.routeShortName].filter(Boolean)
+      .flatMap(x => (String(x).match(/\d+/g) || []).map(unz));
+    if (!want || !nums.includes(want)) continue;
+    const diff = Math.abs(ms(st.place && st.place.scheduledArrival) - d.planned.getTime());
+    if (diff < bestDiff) { best = st; bestDiff = diff; }
+  }
+  return best && bestDiff <= 20 * 60000 ? best.tripId : null;
+}
+
 async function api(path) {
   let r;
   try { r = await fetch(API + path); }
   catch (e) { throw new Error("keine Verbindung zu api.transitous.org (Netz/CORS)"); }
-  if (!r.ok) throw new Error("Server meldet HTTP " + r.status);
+  if (!r.ok) { const err = new Error("Server meldet HTTP " + r.status); err.status = r.status; throw err; }
   return r.json();
 }
 
@@ -227,7 +361,7 @@ function render() {
     const from = (a.tripFrom && a.tripFrom.name) || "Herkunft unbekannt";
     const track = pl.track ? " · Gl. " + pl.track : "";
     const plan = (txt.startsWith("+") ? " · plan " + fmt(planned) : "");
-    li.querySelector(".from").textContent = "von " + from + track + plan;
+    li.querySelector(".from").textContent = "von " + from + track + plan + (a.db && a.tripShortName ? " · Zugnr. " + a.tripShortName : "") + (a.reason ? " · " + a.reason : "");
     li.className = "tap";
     li.onclick = () => openTrip(a);
     ul.appendChild(li);
@@ -242,8 +376,8 @@ const tArr = p => p.arrival || p.departure;
 const tDep = p => p.departure || p.arrival;
 
 function openTrip(a) {
-  if (!a.tripId) { alert("Für diesen Zug liegen keine Fahrtdaten vor."); return; }
-  tripRef = {id: a.tripId, name: a.displayName || a.routeShortName || "Zug"};
+  if (!a.tripId && !a.db) { alert("Für diesen Zug liegen keine Fahrtdaten vor."); return; }
+  tripRef = {id: a.tripId, name: a.displayName || a.routeShortName || "Zug", row: a.db ? a : null};
   $("dtitle").textContent = tripRef.name + (a.headsign ? " → " + a.headsign : "");
   $("dupd").textContent = "";
   $("banner").textContent = "Lade …";
@@ -262,20 +396,48 @@ function closeTrip(fromPop) {
   document.body.style.overflow = "";
   clearInterval(tripTimer);
   tripRef = null;
-  if (!fromPop) { try { if (history.state && history.state.trip) history.back(); } catch (e) {} }
+  if (!fromPop) { try { if (history.state && history.state.trip) { skipPop = true; history.back(); } } catch (e) {} }
 }
-window.addEventListener("popstate", () => { if (tripRef) closeTrip(true); });
+let skipPop = false;
+window.addEventListener("popstate", () => {
+  if (skipPop) { skipPop = false; return; }
+  if (tripRef) closeTrip(true);
+});
 $("dback").onclick = () => closeTrip(false);
 
 async function loadTrip() {
   if (!tripRef) return;
   try {
+    if (!tripRef.id && tripRef.row) {
+      tripRef.id = await dbTripId(tripRef.row);
+      if (!tripRef) return;
+      if (!tripRef.id) { renderDbOnly(tripRef.row); $("dupd").textContent = ""; return; }
+    }
     const t = await api(`/v5/trip?tripId=${encodeURIComponent(tripRef.id)}`);
     if (!tripRef) return;
     renderTrip(t);
     $("dupd").textContent = "Stand " + new Date().toLocaleTimeString("de-DE", {hour:"2-digit", minute:"2-digit", second:"2-digit"});
   } catch (e) {
     $("dupd").textContent = "Fehler: " + e.message;
+  }
+}
+
+function renderDbOnly(a) {
+  const d = a.db;
+  const B = $("banner"); B.innerHTML = "";
+  const m = document.createElement("div"), sm = document.createElement("small");
+  m.textContent = "Livepositionen für diesen Zug nicht verfügbar";
+  const dl = Math.round((d.actual - d.planned) / 60000);
+  sm.textContent = "Ankunft in " + d.station + " " + fmt(d.actual) + (dl >= 1 ? " (+" + dl + " min)" : "") + " · hier nur die Fahrplanstrecke";
+  B.appendChild(m); B.appendChild(sm);
+  const ul = $("stops"); ul.innerHTML = "";
+  const names = [...d.arPath.map(n => [n, 0]), [d.station, 1], ...d.dpPath.map(n => [n, 0])];
+  for (const [n, mine] of names) {
+    const li = document.createElement("li");
+    li.className = mine ? "cur mine" : "";
+    li.innerHTML = '<div class="t"></div><div class="rail"><div class="dot"></div></div><div class="nm"><b></b></div><div class="dl"></div>';
+    li.querySelector("b").textContent = n;
+    ul.appendChild(li);
   }
 }
 
@@ -294,8 +456,12 @@ function renderTrip(t) {
       } else pts.push(Object.assign({}, p));
     }
   }
+  renderPts(pts, legs.some(l => l.realTime));
+}
+
+function renderPts(pts, anyRT) {
+  if (!pts.length) { $("banner").textContent = "Keine Fahrtdaten gefunden."; return; }
   const now = Date.now();
-  const anyRT = legs.some(l => l.realTime);
 
   // Position bestimmen: an einem Halt oder zwischen zwei Halten
   let state = {type: "end", i: pts.length - 1};
@@ -374,19 +540,43 @@ async function load() {
   $("station").textContent = stop.name;
   $("upd").textContent = "Lade …";
   try {
-    // Mehr Zeilen laden, damit nach dem Filtern noch genug übrig bleiben
-    const data = await api(`/v5/stoptimes?stopId=${encodeURIComponent(stop.id)}&n=60&arriveBy=true&time=${encodeURIComponent(new Date().toISOString())}&direction=LATER`);
-    let arr = data.stopTimes || [];
-    const rail = arr.filter(a => RAIL.test(a.mode || ""));
-    if (rail.length) arr = rail;
-    rows = arr;
+    if (stop.src === "be") stop = {id: null, eva: stop.id, name: stop.name, src: "db"};
+    let got = false, dbErr = "";
+    try {
+      if (!stop.eva) { stop.eva = await dbEva(stop.name); save(stop); }
+      const dbRows = await dbBoard(stop.eva, stop.name);
+      if (!dbRows.length) throw new Error("DB liefert für diesen Bahnhof keine Ankünfte");
+      rows = dbRows; got = true; usedDB = true;
+    } catch (e) { dbErr = e.message; }
+    if (!got) {            // Ersatz: Transitous (weniger zuverlässige Echtzeit)
+      usedDB = false;
+      if (!stop.id) {
+        const g = await api(`/v1/geocode?text=${encodeURIComponent(stop.name)}&type=STOP&language=de`);
+        if (!g.length) throw new Error(dbErr || "Bahnhof nicht gefunden: " + stop.name);
+        stop.id = g[0].id; save(stop);
+      }
+      const data = await api(`/v5/stoptimes?stopId=${encodeURIComponent(stop.id)}&n=60&arriveBy=true&time=${encodeURIComponent(new Date().toISOString())}&direction=LATER`);
+      let arr = data.stopTimes || [];
+      const rail = arr.filter(a => RAIL.test(a.mode || ""));
+      if (rail.length) arr = rail;
+      rows = arr;
+    }
+    drawFooter();
     loaded = true;
     render();
-    $("upd").textContent = "Stand " + new Date().toLocaleTimeString("de-DE", {hour:"2-digit", minute:"2-digit", second:"2-digit"});
+    $("upd").textContent = "Stand " + new Date().toLocaleTimeString("de-DE", {hour:"2-digit", minute:"2-digit", second:"2-digit"})
+      + (usedDB ? " · DB-Echtzeit" : " · Ersatzquelle (DB: " + (dbErr || "?") + ")");
   } catch (e) {
     $("upd").textContent = "Fehler";
     $("msg").textContent = e.message;
   }
+}
+let usedDB = true;
+function drawFooter() {
+  document.querySelector("footer").innerHTML = (usedDB
+    ? 'Daten: DB InfraGO AG, <a href="https://creativecommons.org/licenses/by/4.0/deed.de">CC BY 4.0</a> (Timetables-API)'
+    : 'Daten: <a href="https://transitous.org/sources/">Transitous</a>')
+    + ' · Zuglauf: Transitous · Karten: © OpenStreetMap-Mitwirkende · Version 13';
 }
 
 function setStop(s) {
