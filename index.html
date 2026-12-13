@@ -89,6 +89,9 @@
   #rback { margin:0; background:#333; padding:10px 14px; font-size:16px; }
   #rtitle { font-size:20px; font-weight:700; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
   #rmap { flex:1 1 auto; min-height:220px; margin:0 12px 8px; border-radius:12px; overflow:hidden; background:#222; color:var(--mut); }
+  #rlist { flex:0 0 auto; display:flex; gap:8px; overflow-x:auto; margin:0 12px 8px; padding-bottom:2px; }
+  #rlist button { flex:0 0 auto; border:1px solid #666; background:#222; color:#fff; border-radius:18px; padding:8px 12px; font-size:14px; font-weight:700; }
+  #rlist button i { display:inline-block; width:10px; height:10px; border-radius:50%; margin-right:6px; }
   #rnote { flex:0 0 auto; margin:0 12px 16px; color:var(--mut); font-size:12px; line-height:1.4; }
   .trlabel { background:#111; color:#fff; border:1px solid #666; font-weight:700; font-size:12px; padding:1px 5px; box-shadow:none; }
   #dmap { margin:0 0 0 auto; flex:0 0 auto; background:#333; padding:10px 14px; font-size:16px; }
@@ -119,7 +122,7 @@
 </header>
 <div id="msg"></div>
 <ul id="list"></ul>
-<footer>Daten: <a href="https://transitous.org/sources/">Transitous</a> · Karten: © OpenStreetMap-Mitwirkende · Version 15</footer>
+<footer>Daten: <a href="https://transitous.org/sources/">Transitous</a> · Karten: © OpenStreetMap-Mitwirkende · Version 16</footer>
 
 <div id="detail">
   <header>
@@ -139,6 +142,7 @@
     <div class="ttl"><div id="rtitle"></div><div class="sub">Anfahrende Züge</div></div>
   </header>
   <div id="rmap"></div>
+  <div id="rlist"></div>
   <div id="rnote"></div>
 </div>
 
@@ -788,8 +792,11 @@ async function radarDraw() {
     const min = delayMin(it.a);
     const mk = L.circleMarker(p, {radius: 9, color: "#fff", weight: 2, fillColor: delayColor(min), fillOpacity: 1}).addTo(radar.layer)
       .bindTooltip((it.a.displayName || "Zug") + (min >= 1 ? " +" + min : ""), {permanent: true, direction: "right", offset: [10, 0], className: "trlabel"});
-    mk.on("click", () => openTrip(it.a));
-    radar.markers.push({it, mk});
+    const hit = L.circleMarker(p, {radius: 26, stroke: false, fillColor: "#000", fillOpacity: 0.01}).addTo(radar.layer);
+    const go = () => openTrip(it.a);
+    mk.on("click", go); hit.on("click", go);
+    mk.on("tooltipopen", e => { const el = e.tooltip.getElement(); if (el) { el.style.pointerEvents = "auto"; el.onclick = go; } });
+    radar.markers.push({it, mk, hit});
     bounds.push(p);
   }
   if (!radar.fitted) {
@@ -797,10 +804,19 @@ async function radarDraw() {
     else if (!radar.loaded && st) radar.map.setView(st, 12);
     else if (!bounds.length) radar.map.setView([51.2, 10.4], 6);
   }
+  const rl = $("rlist"); rl.innerHTML = "";
+  for (const {it} of radar.markers) {
+    const b = document.createElement("button"), d = document.createElement("i");
+    d.style.background = delayColor(delayMin(it.a));
+    b.appendChild(d);
+    b.appendChild(document.createTextNode((it.a.displayName || "Zug") + (it.a.headsign ? " → " + it.a.headsign : "")));
+    b.onclick = () => openTrip(it.a);
+    rl.appendChild(b);
+  }
   $("rnote").textContent = radar.loaded
     ? (radar.markers.length ? radar.markers.length + " Züge unterwegs" : "Gerade ist kein Zug zum Bahnhof unterwegs")
       + (radar.skipped ? " · " + radar.skipped + " ohne Kartendaten" : "")
-      + ". Farbe: grün pünktlich, orange bis 5 min, rot ab 6 min Verspätung. Die Positionen sind berechnet, kein GPS. Tippe auf einen Zug für Details."
+      + ". Farbe: grün pünktlich, orange bis 5 min, rot ab 6 min Verspätung. Die Positionen sind berechnet, kein GPS. Tippe auf einen Zug (Karte oder Liste) für den Zuglauf."
     : "Lade Züge …";
 }
 
@@ -838,7 +854,7 @@ async function radarLoad() {
 
 function radarTick() {
   if (!radar.open || document.hidden) return;
-  for (const {it, mk} of radar.markers) { const p = radarPos(it); if (p) mk.setLatLng(p); }
+  for (const {it, mk, hit} of radar.markers) { const p = radarPos(it); if (p) { mk.setLatLng(p); hit.setLatLng(p); } }
 }
 
 async function openRadar() {
@@ -912,7 +928,7 @@ function drawFooter() {
   document.querySelector("footer").innerHTML = (usedDB
     ? 'Daten: DB InfraGO AG, <a href="https://creativecommons.org/licenses/by/4.0/deed.de">CC BY 4.0</a> (Timetables-API)'
     : 'Daten: <a href="https://transitous.org/sources/">Transitous</a>')
-    + ' · Zuglauf: Transitous · Karten: © OpenStreetMap-Mitwirkende · Version 15';
+    + ' · Zuglauf: Transitous · Karten: © OpenStreetMap-Mitwirkende · Version 16';
 }
 
 function setStop(s) {
