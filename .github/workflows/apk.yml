@@ -1,0 +1,71 @@
+# Baut aus den Dateien der Web-App (index.html, sw.js, manifest, Symbole) eine installierbare Android-APK.
+# Läuft automatisch bei jeder Änderung und lässt sich unter "Actions" auch von Hand starten.
+# Die fertige APK liegt danach unter "Releases" (Eintrag "Aktuelle APK") und als Download im Lauf selbst.
+name: APK bauen
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - uses: android-actions/setup-android@v3
+
+      - name: Web-Dateien für die App zusammenstellen
+        run: |
+          mkdir www
+          cp index.html sw.js manifest.webmanifest www/
+          cp icon-*.png www/
+
+      - name: Android-Projekt erzeugen
+        run: |
+          npm init -y
+          npm install @capacitor/core@7 @capacitor/cli@7 @capacitor/android@7
+          cat > capacitor.config.json <<'JSON'
+          {
+            "appId": "de.minibilli.ankuenfte",
+            "appName": "Ankünfte",
+            "webDir": "www",
+            "server": { "androidScheme": "https" }
+          }
+          JSON
+          npx cap add android
+          # Standortzugriff erlauben (Capacitor bringt nur "Internet" mit)
+          sed -i 's#</manifest>#    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />\n    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />\n</manifest>#' android/app/src/main/AndroidManifest.xml
+          npx cap sync android
+
+      - name: APK bauen
+        working-directory: android
+        run: ./gradlew assembleDebug
+
+      - name: APK umbenennen
+        run: cp android/app/build/outputs/apk/debug/app-debug.apk Ankuenfte.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Ankuenfte-APK
+          path: Ankuenfte.apk
+
+      - name: Als Release veröffentlichen
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: apk-aktuell
+          name: Aktuelle APK
+          body: Neueste Android-Version der App. Ankuenfte.apk herunterladen und auf dem Handy öffnen.
+          files: Ankuenfte.apk
