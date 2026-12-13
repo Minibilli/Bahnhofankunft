@@ -81,6 +81,10 @@
   #sinfo { color:var(--mut); font-size:13px; line-height:1.4; }
   #sres { list-style:none; margin:0; padding:0 12px 32px; }
   #msg { padding:16px; color:var(--mut); }
+  [hidden] { display:none !important; }
+  #dmap { margin:0 0 0 auto; flex:0 0 auto; background:#333; padding:10px 14px; font-size:16px; }
+  #mapbox { height:62vh; min-height:300px; margin:0 12px 8px; border-radius:12px; overflow:hidden; background:#222; color:var(--mut); }
+  #mapnote { margin:0 12px 32px; color:var(--mut); font-size:12px; line-height:1.4; }
   footer { padding:0 16px 24px; color:var(--mut); font-size:12px; }
   footer a { color:var(--mut); }
 </style>
@@ -106,14 +110,17 @@
 </header>
 <div id="msg"></div>
 <ul id="list"></ul>
-<footer>Daten: <a href="https://transitous.org/sources/">Transitous</a> · Karten: © OpenStreetMap-Mitwirkende · Version 13</footer>
+<footer>Daten: <a href="https://transitous.org/sources/">Transitous</a> · Karten: © OpenStreetMap-Mitwirkende · Version 14</footer>
 
 <div id="detail">
   <header>
     <button id="dback">&#8249; Zurück</button>
     <div class="ttl"><div id="dtitle"></div><div class="sub" id="dupd"></div></div>
+    <button id="dmap" hidden>Karte</button>
   </header>
   <div id="banner">Lade …</div>
+  <div id="mapbox" hidden></div>
+  <div id="mapnote" hidden>Die Position des Zuges ist berechnet aus Fahrplan und Verspätung, kein GPS. Sie kann einige hundert Meter danebenliegen. Karte: © OpenStreetMap-Mitwirkende.</div>
   <ul id="stops"></ul>
 </div>
 
@@ -375,6 +382,143 @@ const ms = iso => iso ? new Date(iso).getTime() : NaN;
 const tArr = p => p.arrival || p.departure;
 const tDep = p => p.departure || p.arrival;
 
+// ---------- Karte im Zugdetail ----------
+let map = null, mapLayers = null, mapOpen = false, mapState = null, mapPoly = [], mapFitted = false, leafletP = null;
+
+function loadLeaflet() {
+  if (window.L) return Promise.resolve();
+  if (leafletP) return leafletP;
+  leafletP = new Promise((res, rej) => {
+    const css = document.createElement("link");
+    css.rel = "stylesheet";
+    css.href = "https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css";
+    document.head.appendChild(css);
+    const sc = document.createElement("script");
+    sc.src = "https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js";
+    sc.onload = () => res();
+    sc.onerror = () => { leafletP = null; rej(new Error("Das Kartenpaket konnte nicht geladen werden. Bitte Verbindung prüfen.")); };
+    document.head.appendChild(sc);
+  });
+  return leafletP;
+}
+
+// Streckenform von Transitous: kodierte Linie mit 6 Nachkommastellen
+function decodePoly(str, prec) {
+  const f = Math.pow(10, prec || 6), out = [];
+  let i = 0, lat = 0, lon = 0;
+  while (i < str.length) {
+    let b, sh = 0, r = 0;
+    do { b = str.charCodeAt(i++) - 63; r |= (b & 31) << sh; sh += 5; } while (b >= 32 && i < str.length);
+    lat += (r & 1) ? ~(r >> 1) : (r >> 1);
+    sh = 0; r = 0;
+    do { b = str.charCodeAt(i++) - 63; r |= (b & 31) << sh; sh += 5; } while (b >= 32 && i < str.length);
+    lon += (r & 1) ? ~(r >> 1) : (r >> 1);
+    out.push([lat / f, lon / f]);
+  }
+  return out;
+}
+
+function distM(a, b) {
+  const k = Math.PI / 180;
+  const x = (b[1] - a[1]) * k * Math.cos((a[0] + b[0]) * k / 2), y = (b[0] - a[0]) * k;
+  return Math.sqrt(x * x + y * y) * 6371000;
+}
+
+// Stelle auf der Strecke, die einem Halt am nächsten liegt (von vorn nach hinten gesucht)
+function nearestIdx(poly, pt, from) {
+  let best = from, bd = Infinity;
+  for (let i = from; i < poly.length; i++) {
+    const d = distM(poly[i], pt);
+    if (d < bd) { bd = d; best = i; }
+  }
+  return best;
+}
+
+// Punkt, der den Anteil f (0 bis 1) des Weges entlang der Linie zurückgelegt hat
+function pointAlong(path, f) {
+  if (path.length < 2) return path[0];
+  const seg = []; let tot = 0;
+  for (let i = 1; i < path.length; i++) { const d = distM(path[i - 1], path[i]); seg.push(d); tot += d; }
+  let target = tot * f;
+  for (let i = 0; i < seg.length; i++) {
+    if (target <= seg[i] || i === seg.length - 1) {
+      const r = seg[i] ? Math.max(0, Math.min(1, target / seg[i])) : 0;
+      return [path[i][0] + (path[i + 1][0] - path[i][0]) * r, path[i][1] + (path[i + 1][1] - path[i][1]) * r];
+    }
+    target -= seg[i];
+  }
+  return path[0];
+}
+
+// Berechnete Position des Zuges: am Halt oder anteilig nach Zeit zwischen zwei Halten
+function trainPoint(st) {
+  const {pts, state, poly} = st;
+  const at = i => (pts[i] && pts[i].lat != null) ? [pts[i].lat, pts[i].lon] : null;
+  if (state.type !== "between") return at(state.i);
+  const A = at(state.i - 1), B = at(state.i);
+  if (!A || !B) return A || B;
+  const t0 = ms(tDep(pts[state.i - 1])), t1 = ms(tArr(pts[state.i]));
+  const f = t1 > t0 ? Math.max(0, Math.min(1, (Date.now() - t0) / (t1 - t0))) : 0.5;
+  if (poly.length > 1) {
+    let idx = 0, ia = 0, ib = 0;
+    for (let k = 0; k <= state.i; k++) {
+      const c = at(k);
+      if (!c) continue;
+      idx = nearestIdx(poly, c, idx);
+      if (k === state.i - 1) ia = idx;
+      if (k === state.i) ib = idx;
+    }
+    if (ib > ia) return pointAlong(poly.slice(ia, ib + 1), f);
+  }
+  return [A[0] + (B[0] - A[0]) * f, A[1] + (B[1] - A[1]) * f];
+}
+
+function setMapView(on) {
+  mapOpen = on;
+  $("mapbox").hidden = !on;
+  $("mapnote").hidden = !on;
+  $("stops").hidden = on;
+  $("dmap").textContent = on ? "Liste" : "Karte";
+  if (on) drawMap();
+}
+$("dmap").onclick = () => setMapView(!mapOpen);
+
+async function drawMap() {
+  if (!mapState || !mapOpen) return;
+  const box = $("mapbox");
+  try { await loadLeaflet(); } catch (e) { box.textContent = e.message; return; }
+  if (!mapOpen || !mapState) return;
+  if (!map) {
+    box.textContent = "";
+    map = L.map(box);
+    L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {maxZoom: 18, attribution: "© OpenStreetMap-Mitwirkende"}).addTo(map);
+    mapLayers = L.layerGroup().addTo(map);
+  }
+  mapLayers.clearLayers();
+  map.invalidateSize();
+  const {pts, state, poly} = mapState;
+  const withPos = pts.filter(p => p.lat != null);
+  const line = poly.length > 1 ? poly : withPos.map(p => [p.lat, p.lon]);
+  if (line.length > 1) L.polyline(line, {color: "#ec0016", weight: 4, opacity: 0.8}).addTo(mapLayers);
+  pts.forEach((p, i) => {
+    if (p.lat == null) return;
+    const mine = stop && (p.stopId === stop.id || p.name === stop.name);
+    L.circleMarker([p.lat, p.lon], {radius: mine ? 7 : 4, color: mine ? "#ff9f0a" : "#444", weight: 2, fillColor: mine ? "#ff9f0a" : "#fff", fillOpacity: 1})
+      .bindTooltip(p.name + " · " + fmt(i === 0 ? tDep(p) : tArr(p))).addTo(mapLayers);
+  });
+  const tp = trainPoint(mapState);
+  if (tp) L.circleMarker(tp, {radius: 10, color: "#fff", weight: 3, fillColor: "#ec0016", fillOpacity: 1})
+    .bindTooltip("Zug (berechnete Position)").addTo(mapLayers);
+  if (!mapFitted) {
+    // Ausschnitt: der Zug und je zwei Halte davor und danach
+    const lo = Math.max(0, state.i - 2), hi = Math.min(pts.length - 1, state.i + 2);
+    const b = pts.slice(lo, hi + 1).filter(p => p.lat != null).map(p => [p.lat, p.lon]);
+    if (tp) b.push(tp);
+    if (b.length) { map.fitBounds(L.latLngBounds(b), {padding: [30, 30], maxZoom: 13}); mapFitted = true; }
+  }
+}
+
+
 function openTrip(a) {
   if (!a.tripId && !a.db) { alert("Für diesen Zug liegen keine Fahrtdaten vor."); return; }
   tripRef = {id: a.tripId, name: a.displayName || a.routeShortName || "Zug", row: a.db ? a : null};
@@ -386,6 +530,8 @@ function openTrip(a) {
   $("detail").scrollTop = 0;
   document.body.style.overflow = "hidden";
   firstScroll = true;
+  mapState = null; mapPoly = []; mapFitted = false;
+  $("dmap").hidden = true; setMapView(false);
   try { history.pushState({trip: 1}, ""); } catch (e) {}
   loadTrip();
   clearInterval(tripTimer);
@@ -396,6 +542,7 @@ function closeTrip(fromPop) {
   document.body.style.overflow = "";
   clearInterval(tripTimer);
   tripRef = null;
+  setMapView(false); mapState = null;
   if (!fromPop) { try { if (history.state && history.state.trip) { skipPop = true; history.back(); } } catch (e) {} }
 }
 let skipPop = false;
@@ -424,6 +571,7 @@ async function loadTrip() {
 
 function renderDbOnly(a) {
   const d = a.db;
+  mapState = null; $("dmap").hidden = true; setMapView(false);
   const B = $("banner"); B.innerHTML = "";
   const m = document.createElement("div"), sm = document.createElement("small");
   m.textContent = "Livepositionen für diesen Zug nicht verfügbar";
@@ -455,6 +603,10 @@ function renderTrip(t) {
         last.scheduledDeparture = p.scheduledDeparture || last.scheduledDeparture;
       } else pts.push(Object.assign({}, p));
     }
+  }
+  mapPoly = [];
+  for (const leg of legs) {
+    if (leg.legGeometry && leg.legGeometry.points) mapPoly = mapPoly.concat(decodePoly(leg.legGeometry.points, leg.legGeometry.precision));
   }
   renderPts(pts, legs.some(l => l.realTime));
 }
@@ -527,6 +679,10 @@ function renderPts(pts, anyRT) {
     ul.appendChild(li);
   });
 
+  mapState = {pts, state, poly: mapPoly};
+  $("dmap").hidden = !pts.some(p => p.lat != null);
+  if (mapOpen) drawMap();
+
   if (firstScroll) {
     firstScroll = false;
     const target = ul.querySelector(".cur") || ul.querySelector(".gap");
@@ -576,7 +732,7 @@ function drawFooter() {
   document.querySelector("footer").innerHTML = (usedDB
     ? 'Daten: DB InfraGO AG, <a href="https://creativecommons.org/licenses/by/4.0/deed.de">CC BY 4.0</a> (Timetables-API)'
     : 'Daten: <a href="https://transitous.org/sources/">Transitous</a>')
-    + ' · Zuglauf: Transitous · Karten: © OpenStreetMap-Mitwirkende · Version 13';
+    + ' · Zuglauf: Transitous · Karten: © OpenStreetMap-Mitwirkende · Version 14';
 }
 
 function setStop(s) {
